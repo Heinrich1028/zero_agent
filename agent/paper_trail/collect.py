@@ -197,6 +197,107 @@ def is_quota_error(exc: BaseException) -> bool:
     return any(marker in text for marker in QUOTA_MARKERS)
 
 
+# Errors after which further sessions cannot succeed either: stop the whole run.
+FATAL_MARKERS = (
+    "未登录",
+    "authentication",
+    "unauthorized",
+    "invalid api key",
+    "incorrect api key",
+)
+# Stop a batch when this many session attempts fail in a row (likely systematic).
+MAX_CONSECUTIVE_FAILURES = 3
+
+
+class CollectionStopped(RuntimeError):
+    """A failure that makes the remaining sessions pointless (login, repeated failures)."""
+
+
+def is_fatal_error(exc: BaseException) -> bool:
+    if isinstance(exc, (QuotaExhausted, CollectionStopped)) or is_quota_error(exc):
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in FATAL_MARKERS)
+
+
+def normalize_persona(persona: dict) -> dict:
+    """Fix the turn count and move plan exactly as collect_one runs them."""
+    turns = min(MAX_CHAIN_TURNS, int(persona.get("max_turns") or 3))
+    moves = list(persona.get("jump_plan") or [])[:turns]
+    while len(moves) < turns:
+        moves.append("narrow")
+    return {**persona, "jump_plan": moves, "max_turns": turns}
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def session_is_complete(directory: Path) -> bool:
+    """True when every planned turn of a collected session finished."""
+    manifest = _read_json(directory / "manifest.json")
+    persona = _read_json(directory / "persona.json")
+    if not isinstance(manifest, dict) or not isinstance(persona, dict):
+        return False
+    status = manifest.get("collect_status")
+    if isinstance(status, dict):
+        return status.get("state") == "complete"
+    # Sessions collected before collect_status existed: check the turns themselves.
+    turns = manifest.get("turn_usage") or []
+    planned = int(persona.get("max_turns") or 0)
+    return (
+        manifest.get("status") == "completed"
+        and planned > 0
+        and len(turns) == planned
+        and all(turn.get("complete", True) for turn in turns)
+    )
+
+
+def matching_sessions(root: Path, persona: dict) -> list[Path]:
+    """Session directories under root that were collected for exactly this persona."""
+    prefix = constructed_dirname(persona["id"], "0" * 32)[: -32]
+    found = []
+    for directory in sorted(Path(root).glob(prefix + "*")):
+        if directory.is_dir() and _read_json(directory / "persona.json") == persona:
+            found.append(directory)
+    return found
+
+
+def mark_superseded(directory: Path, replacement: Path) -> None:
+    manifest = _read_json(directory / "manifest.json")
+    if not isinstance(manifest, dict):
+        return
+    status = manifest.get("collect_status")
+    status = dict(status) if isinstance(status, dict) else {"state": "incomplete"}
+    status["superseded_by"] = replacement.name
+    manifest["collect_status"] = status
+    temporary = directory / "manifest.json.tmp"
+    temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+    temporary.replace(directory / "manifest.json")
+
+
+def existing_result(directory: Path, backend: str) -> dict:
+    manifest = _read_json(directory / "manifest.json") or {}
+    persona = _read_json(directory / "persona.json") or {}
+    return {
+        "session_id": manifest.get("session_id"),
+        "directory": str(directory),
+        "storage_kind": manifest.get("storage_kind"),
+        "backend": backend,
+        "persona_id": persona.get("id"),
+        "prompt_version": persona.get("prompt_version"),
+        "turns": len(manifest.get("turn_usage") or []),
+        "model": manifest.get("teacher_model") or (manifest.get("config") or {}).get("model"),
+        "dialogue_chain": str(directory / "dialogue_chain.json"),
+    }
+
+
+BACKENDS = ("deepseek", "codebuddy")
+
+
 async def collect_one(
     persona: dict,
     *,
@@ -206,24 +307,38 @@ async def collect_one(
     directory_root: Path | None = None,
     user_config: dict | None = None,
     extra_manifest: dict | None = None,
+    backend: str = "deepseek",
 ) -> dict:
-    config = config or settings()
-    cache = cache or ResponseCache(data_root() / "cache")
-    turns = min(MAX_CHAIN_TURNS, int(persona.get("max_turns") or 3))
-    moves = list(persona.get("jump_plan") or [])[:turns]
-    while len(moves) < turns:
-        moves.append("narrow")
-    persona = {**persona, "jump_plan": moves, "max_turns": turns}
+    persona = normalize_persona(persona)
+    moves = persona["jump_plan"]
     session_id = uuid4().hex
-    root = Path(directory_root) if directory_root is not None else constructed_root()
-    directory = root / constructed_dirname(persona["id"], session_id)
-    session = PaperSession(config, cache, session_id=session_id, directory=directory)
+    if backend == "codebuddy":
+        # 小埋 and the virtual user both run on CodeBuddy CLI; no DeepSeek API key.
+        from .codebuddy.session import CodeBuddySession, codebuddy_root, load_codebuddy_settings
+
+        config = config or load_codebuddy_settings()
+        root = Path(directory_root) if directory_root is not None else codebuddy_root()
+        directory = root / constructed_dirname(persona["id"], session_id)
+        session = CodeBuddySession(config, session_id=session_id, directory=directory)
+    else:
+        config = config or settings()
+        cache = cache or ResponseCache(data_root() / "cache")
+        root = Path(directory_root) if directory_root is not None else constructed_root()
+        directory = root / constructed_dirname(persona["id"], session_id)
+        session = PaperSession(config, cache, session_id=session_id, directory=directory)
     if extra_manifest:
         session.manifest.update(extra_manifest)
         session.save_json("manifest.json", session.manifest)
     session.attach_persona(persona, moves)
-    user = VirtualUser(config, persona, user_config=user_config)
+    if backend == "codebuddy":
+        user = session.virtual_user(persona)
+    else:
+        user = VirtualUser(config, persona, user_config=user_config)
     assistant_text = ""
+    # Whether every planned turn finished; resuming a batch skips only "complete".
+    collect_status = {"state": "running", "turns_done": 0, "turns_planned": len(moves)}
+    session.manifest["collect_status"] = collect_status
+    session.save_json("manifest.json", session.manifest)
     try:
         for index, move in enumerate(moves, start=1):
             try:
@@ -243,13 +358,16 @@ async def collect_one(
                     raise QuotaExhausted(message)
                 raise RuntimeError(message)
             assistant_text = done.get("answer") or ""
+            collect_status["turns_done"] = index
             if on_turn_done is not None:
                 on_turn_done(persona, index, move)
-        session.save_json("virtual_user_calls.json", user.calls)
+        collect_status["state"] = "complete"
         return {
             "session_id": session.id,
             "directory": str(session.directory),
-            "storage_kind": (extra_manifest or {}).get("storage_kind") or "constructed",
+            "storage_kind": (extra_manifest or {}).get("storage_kind")
+            or ("constructed_codebuddy" if backend == "codebuddy" else "constructed"),
+            "backend": backend,
             "persona_id": persona["id"],
             "prompt_version": persona.get("prompt_version")
             or personas_mod.VIRTUAL_USER_PROMPT_VERSION,
@@ -257,7 +375,21 @@ async def collect_one(
             "model": config["model"],
             "dialogue_chain": str(session.directory / "dialogue_chain.json"),
         }
+    except BaseException as exc:
+        interrupted = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt))
+        collect_status["state"] = "interrupted" if interrupted else "failed"
+        collect_status["error"] = (str(exc) or exc.__class__.__name__)[:500]
+        # Lets the batch runner report which directory the failed attempt used.
+        try:
+            exc.session_directory = str(session.directory)
+        except AttributeError:
+            pass
+        raise
     finally:
+        collect_status["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        session.manifest["collect_status"] = collect_status
+        session.save_json("manifest.json", session.manifest)
+        session.save_json("virtual_user_calls.json", user.calls)
         await user.close()
         await session.close()
 
@@ -268,91 +400,228 @@ async def collect_batch(
     category: str | None = None,
     max_turns: int | None = 4,
     concurrency: int = 2,
+    backend: str = "deepseek",
+    *,
+    resume: bool = True,
+    retries: int = 1,
 ) -> list:
+    """Collect one batch of sampled personas.
+
+    - resume: the same seed samples the same personas; a persona that already has a
+      complete session under the storage root is skipped, so rerunning an
+      interrupted batch only fills the missing or failed slots.
+    - A session that fails for a non-fatal reason is retried ``retries`` times with a
+      fresh session, then recorded as failed; the other sessions keep running.
+    - Quota / login errors, or MAX_CONSECUTIVE_FAILURES failed attempts in a row,
+      stop the batch: running sessions are cancelled and marked interrupted.
+
+    Returns one entry per slot: the collect_one result plus "status"
+    ("complete" / "existing" / "failed" / "interrupted" / "not_started").
+    The batch summary JSON is written even when the batch stops early.
+    """
     if max_turns is not None and not 1 <= max_turns <= MAX_CHAIN_TURNS:
         raise ValueError(f"max_turns 应为 1–{MAX_CHAIN_TURNS}")
     if concurrency < 1:
         raise ValueError("concurrency 至少为 1")
+    if retries < 0:
+        raise ValueError("retries 不能为负数")
+    if backend not in BACKENDS:
+        raise ValueError(f"backend 应为 {' / '.join(BACKENDS)}")
     load_dotenv(ROOT / "configs/paper_trail/.env", override=False)
     personas = _reload_personas()
-    config = settings()
-    cache = ResponseCache(data_root() / "cache")
+    if backend == "codebuddy":
+        from .codebuddy.session import cli_version, codebuddy_root, load_codebuddy_settings
+
+        config = load_codebuddy_settings()
+        config["cli_version"] = cli_version(config)
+        cache = None
+        storage_root = codebuddy_root()
+        batch_dir = data_root() / "collections" / "codebuddy"
+    else:
+        config = settings()
+        cache = ResponseCache(data_root() / "cache")
+        storage_root = constructed_root()
+        batch_dir = data_root() / "collections"
     version = personas.VIRTUAL_USER_PROMPT_VERSION
-    sampled = personas.sample_batch(
-        count, seed=seed, category=category, max_turns=max_turns
-    )
-    planned_turns = sum(int(p.get("max_turns") or max_turns or 4) for p in sampled)
+    sampled = [
+        normalize_persona(persona)
+        for persona in personas.sample_batch(
+            count, seed=seed, category=category, max_turns=max_turns
+        )
+    ]
+
+    slots: list[dict] = []
+    claimed: set[Path] = set()
+    for index, persona in enumerate(sampled):
+        slot = {
+            "index": index,
+            "persona_id": persona["id"],
+            "status": "not_started",
+            "result": None,
+            "attempts": [],
+            "previous": [],
+        }
+        if resume:
+            for directory in matching_sessions(storage_root, persona):
+                if directory in claimed:
+                    continue
+                if slot["result"] is None and session_is_complete(directory):
+                    claimed.add(directory)
+                    slot["status"] = "existing"
+                    slot["result"] = existing_result(directory, backend)
+                elif not session_is_complete(directory):
+                    slot["previous"].append(directory)
+        slots.append(slot)
+    todo = [slot["index"] for slot in slots if slot["status"] != "existing"]
+    planned_turns = sum(sampled[index]["max_turns"] for index in todo)
     tqdm.write(
-        f"开始采集：{len(sampled)} 条会话 × 约 {planned_turns} 轮 · "
+        f"开始采集：{len(sampled)} 条会话（已完成跳过 {len(sampled) - len(todo)}，"
+        f"本次 {len(todo)}）× 约 {planned_turns} 轮 · backend={backend} · "
         f"model={config['model']} · seed={seed} · concurrency={concurrency} · "
         f"prompt={version}"
     )
     started = time.monotonic()
-    results = [None] * len(sampled)
     session_bar = tqdm(total=len(sampled), desc="会话", unit="条", dynamic_ncols=True)
+    session_bar.update(len(sampled) - len(todo))
     turn_bar = tqdm(total=planned_turns, desc="轮次", unit="轮", dynamic_ncols=True)
     progress_lock = asyncio.Lock()
     semaphore = asyncio.Semaphore(concurrency)
     stop_error: BaseException | None = None
+    consecutive_failures = 0
+    tasks: list[asyncio.Task] = []
 
     def note_turn(persona: dict, index: int, move: str) -> None:
         turn_bar.update(1)
         turn_bar.set_postfix_str(f"{persona['id'][:24]} · {index}/{persona['max_turns']} · {move}")
 
-    async def run_one(index: int, persona: dict) -> None:
+    def stop(error: BaseException) -> None:
         nonlocal stop_error
-        if stop_error is not None:
-            return
+        if stop_error is None:
+            stop_error = error
+        current = asyncio.current_task()
+        for task in tasks:
+            if task is not current:
+                task.cancel()
+
+    async def run_one(index: int) -> None:
+        nonlocal consecutive_failures
+        slot, persona = slots[index], sampled[index]
+        label = f"[{index + 1}/{len(sampled)}] {persona['id']}"
         async with semaphore:
-            if stop_error is not None:
+            for attempt in range(1, retries + 2):
+                if stop_error is not None:
+                    return
+                if attempt > 1:
+                    turn_bar.total += persona["max_turns"]
+                    turn_bar.refresh()
+                async with progress_lock:
+                    session_bar.set_postfix_str(f"运行中 {persona['id'][:32]}", refresh=False)
+                try:
+                    result = await collect_one(
+                        persona,
+                        config=config,
+                        cache=cache,
+                        on_turn_done=note_turn,
+                        backend=backend,
+                        extra_manifest={
+                            "batch": {
+                                "seed": seed,
+                                "index": index,
+                                "count": count,
+                                "category": category,
+                                "max_turns": max_turns,
+                                "prompt_version": version,
+                                "attempt": attempt,
+                            }
+                        },
+                    )
+                except (asyncio.CancelledError, KeyboardInterrupt):
+                    slot["status"] = "interrupted"
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one session must not sink the batch
+                    slot["status"] = "failed"
+                    slot["attempts"].append(
+                        {
+                            "attempt": attempt,
+                            "directory": getattr(exc, "session_directory", None),
+                            "error": (str(exc) or exc.__class__.__name__)[:500],
+                        }
+                    )
+                    if is_fatal_error(exc):
+                        tqdm.write(f"✗ {label} 失败，停止采集：{exc}")
+                        stop(QuotaExhausted(str(exc)) if is_quota_error(exc) else exc)
+                        return
+                    consecutive_failures += 1
+                    retry = attempt <= retries
+                    tqdm.write(
+                        f"✗ {label} 第 {attempt} 次失败：{exc}"
+                        + ("，换新会话重试" if retry else "，跳过，重跑同一命令可补齐")
+                    )
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        tqdm.write(f"连续 {consecutive_failures} 次会话失败，停止采集。")
+                        stop(
+                            CollectionStopped(
+                                f"连续 {consecutive_failures} 次会话失败，最后一次：{exc}"
+                            )
+                        )
+                        return
+                    if retry:
+                        continue
+                    return
+                consecutive_failures = 0
+                slot["status"] = "complete"
+                slot["result"] = result
+                for previous in slot["previous"]:
+                    mark_superseded(previous, Path(result["directory"]))
+                async with progress_lock:
+                    session_bar.update(1)
+                    tqdm.write(
+                        f"✓ {label} · {result['turns']} 轮 → {result['directory']}"
+                    )
                 return
-            async with progress_lock:
-                session_bar.set_postfix_str(f"运行中 {persona['id'][:32]}", refresh=False)
-            try:
-                result = await collect_one(
-                    persona,
-                    config=config,
-                    cache=cache,
-                    on_turn_done=note_turn,
-                )
-            except BaseException as exc:
-                stop_error = exc
-                tqdm.write(f"✗ [{index + 1}/{len(sampled)}] {persona['id']} 失败：{exc}")
-                raise
-            results[index] = result
-            async with progress_lock:
-                session_bar.update(1)
-                tqdm.write(
-                    f"✓ [{session_bar.n:.0f}/{len(sampled)}] {result['persona_id']} · "
-                    f"{result['turns']} 轮 → {result['directory']}"
-                )
+
+    def write_summary() -> Path:
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        path = batch_dir / f"batch-{seed if seed is not None else 'rand'}-{version}.json"
+        entries = []
+        for slot in slots:
+            entry = dict(slot["result"] or {"persona_id": slot["persona_id"]})
+            entry.update(
+                index=slot["index"],
+                status=slot["status"],
+                attempts=slot["attempts"],
+                previous=[str(p) for p in slot["previous"]],
+            )
+            entries.append(entry)
+        payload = {
+            "prompt_version": version,
+            "seed": seed,
+            "count": len(sampled),
+            "max_turns": max_turns,
+            "concurrency": concurrency,
+            "backend": backend,
+            "model": config["model"],
+            "complete": sum(slot["status"] in ("complete", "existing") for slot in slots),
+            "stopped": None if stop_error is None else str(stop_error)[:500],
+            "results": entries,
+        }
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return path
 
     try:
-        await asyncio.gather(
-            *(run_one(index, persona) for index, persona in enumerate(sampled))
-        )
+        tasks.extend(asyncio.ensure_future(run_one(index)) for index in todo)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         session_bar.close()
         turn_bar.close()
-    batch_dir = data_root() / "collections"
-    batch_dir.mkdir(parents=True, exist_ok=True)
-    path = batch_dir / f"batch-{seed if seed is not None else 'rand'}-{version}.json"
-    payload = {
-        "prompt_version": version,
-        "seed": seed,
-        "count": len(sampled),
-        "max_turns": max_turns,
-        "concurrency": concurrency,
-        "model": config["model"],
-        "results": results,
-    }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        path = write_summary()
     try:
         if str(ROOT / "dataset") not in sys.path:
             sys.path.insert(0, str(ROOT / "dataset"))
         from paper_trail_data.quality import summarize
 
-        report = summarize(constructed_root())
+        report = summarize(storage_root)
         report_path = batch_dir / "quality_report.json"
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         version_stats = (report.get("by_version") or {}).get(version) or {}
@@ -366,13 +635,14 @@ async def collect_batch(
     except Exception as exc:  # noqa: BLE001 - quality report must not fail collection
         tqdm.write(f"质量报告更新失败：{exc}")
     elapsed = time.monotonic() - started
-    tqdm.write(
-        f"完成：{len([r for r in results if r is not None])}/{len(sampled)} 条 · "
-        f"{elapsed:.1f}s · 汇总 {path}"
-    )
+    done = sum(slot["status"] in ("complete", "existing") for slot in slots)
+    tqdm.write(f"完成：{done}/{len(sampled)} 条 · {elapsed:.1f}s · 汇总 {path}")
     if stop_error is not None:
         raise stop_error
-    return results
+    return [
+        {**(slot["result"] or {"persona_id": slot["persona_id"]}), "status": slot["status"]}
+        for slot in slots
+    ]
 
 
 def main(argv=None):
@@ -384,7 +654,7 @@ def main(argv=None):
         "--max-turns",
         type=int,
         default=4,
-        help=f"每条对话轮数上限，1–{MAX_CHAIN_TURNS}，默认 4",
+        help=f"每条对话的轮数（每场都跑满这么多轮），1–{MAX_CHAIN_TURNS}，默认 4",
     )
     parser.add_argument(
         "--dry-sample",
@@ -407,7 +677,33 @@ def main(argv=None):
         action="store_true",
         help="循环采集：每批结束后自动开下一批，直到额度/余额不足",
     )
+    parser.add_argument(
+        "--backend",
+        choices=BACKENDS,
+        default="deepseek",
+        help="deepseek：AgentScope + DeepSeek API（默认，写入 constructed/）；"
+        "codebuddy：CodeBuddy Code CLI（写入 constructed_codebuddy/，配置 agent_codebuddy.toml）",
+    )
+    parser.add_argument(
+        "--batches",
+        type=int,
+        default=None,
+        help="连续采集 N 批：seed、seed+1 … seed+N-1；中断后重跑同一命令会跳过已完成的会话",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=1,
+        help="单场失败后换新会话重试的次数，默认 1；额度不足或未登录不重试",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="不跳过已完成的会话（默认按 seed 续跑：同一人设已有完整会话就跳过）",
+    )
     args = parser.parse_args(argv)
+    if args.batches is not None and (args.batches < 1 or args.loop):
+        parser.error("--batches 需为正整数，且不能与 --loop 同时使用")
     if args.dry_sample:
         _reload_personas()
         people = personas_mod.sample_batch(
@@ -417,8 +713,9 @@ def main(argv=None):
         return 0
 
     batch_index = 0
+    incomplete: dict[int | None, int] = {}
     while True:
-        seed = args.seed if not args.loop else (args.seed + batch_index)
+        seed = args.seed if not (args.loop or args.batches) else (args.seed + batch_index)
         try:
             results = asyncio.run(
                 collect_batch(
@@ -427,18 +724,24 @@ def main(argv=None):
                     category=args.category,
                     max_turns=args.max_turns,
                     concurrency=args.concurrency,
+                    backend=args.backend,
+                    resume=not args.no_resume,
+                    retries=args.retries,
                 )
             )
         except QuotaExhausted as exc:
             tqdm.write(f"额度/余额不足，停止采集：{exc}")
             return 2
         except KeyboardInterrupt:
-            tqdm.write("收到中断，停止采集。")
+            tqdm.write("收到中断，停止采集。重跑同一命令会跳过已完成的会话。")
             return 130
         except Exception as exc:
             if is_quota_error(exc):
                 tqdm.write(f"额度/余额不足，停止采集：{exc}")
                 return 2
+            if is_fatal_error(exc):
+                tqdm.write(f"停止采集：{exc}。处理后重跑同一命令会跳过已完成的会话。")
+                return 1
             if not args.loop:
                 raise
             tqdm.write(f"本批失败，稍后继续：{exc}")
@@ -447,11 +750,22 @@ def main(argv=None):
             continue
         if args.json:
             print(json.dumps(results, ensure_ascii=False, indent=2))
-        if not args.loop:
-            return 0
+        missing = sum(1 for item in results if item.get("status") not in ("complete", "existing"))
+        if missing:
+            incomplete[seed] = missing
         batch_index += 1
-        tqdm.write(f"进入下一批（batch_index={batch_index}）…")
-
+        if args.loop:
+            tqdm.write(f"进入下一批（batch_index={batch_index}）…")
+            continue
+        if args.batches and batch_index < args.batches:
+            tqdm.write(f"进入下一批（seed={args.seed + batch_index}）…")
+            continue
+        break
+    if incomplete:
+        gaps = "，".join(f"seed {seed} 缺 {n} 场" for seed, n in incomplete.items())
+        tqdm.write(f"有会话未完成（{gaps}）；重跑同一命令会只补这些会话。")
+        return 3
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

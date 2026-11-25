@@ -15,6 +15,7 @@ Agent 名称为「小埋」，由 B站 UP主「良睦路程序员」创建。项
 - [x] simple 全量日志 → 清洗 SFT → loss mask 统一教学入口（[code002_to_sft.py](../../agent/paper_trail/simple/code002_to_sft.py)，运行与检查索引见 [02_dataset.md](02_dataset.md#simple-日志转换教学示例)，mask 算法见 [03_training.md](03_training.md#loss-mask-教学示例仅分词)）。
 - [x] TRL 双卡 QLoRA 完整 1 epoch（`max_length=16384`，见 [03_training.md](03_training.md)）。
 - [x] 本地 vLLM 部署合并后的 SFT，以及教师 flash / 未训 4B / SFT 的虚拟人同协议对比（见 [04_evaluation.md](04_evaluation.md)、[evaluation/paper_trail/README.md](../../evaluation/paper_trail/README.md)）。
+- [ ] CodeBuddy Code CLI 作为教师采集（`collect.py --backend codebuddy`）：MCP 工具服务、会话驱动、轨迹转换、离线检查与真实小样试跑已完成，待批量采集（见 [01_agent.md](01_agent.md#codebuddy-cli-教师mcp-工具服务进行中)、[02_dataset.md](02_dataset.md#codebuddy-cli-后端不走-deepseek-api)）。
 
 代码：[Agent](../../agent/paper_trail/)、[界面](../../interface/paper_trail/)、[配置](../../configs/paper_trail/agent.toml)、[数据/蒸馏](../../dataset/paper_trail_data/)。
 

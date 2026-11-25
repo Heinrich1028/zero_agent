@@ -8,6 +8,8 @@ Design notes
   content blocks type=thinking / reason / reasoning). Default: no thinking in SFT.
 - Never mid-cut the target assistant. If over budget: shrink oldest tool payloads first,
   then drop oldest dialogue turns as whole units (user + following assistant/tool).
+- Skip calls the collector flagged (status running/failed/incomplete, model_mismatch,
+  exclude_reason) unless --include-flagged; older records without these fields are kept.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -389,6 +392,23 @@ def fit_messages_to_budget(
     return fitted
 
 
+# Collectors mark calls that must not become training targets. Records written
+# before these fields existed carry neither, and are kept as before.
+UNFINISHED_STATUSES = {"running", "failed", "incomplete"}
+
+
+def call_skip_reason(call: dict) -> str | None:
+    """Why a recorded llm_call should not become an SFT sample (None = keep)."""
+    if call.get("exclude_reason"):
+        return str(call["exclude_reason"])
+    if call.get("model_mismatch"):
+        return "model_mismatch"
+    status = call.get("status")
+    if status in UNFINISHED_STATUSES:
+        return f"status_{status}"
+    return None
+
+
 def call_to_sample(
     call: dict,
     *,
@@ -466,6 +486,8 @@ def convert_session(
     prompt_versions: set[str] | None,
     tokenizer=None,
     max_tokens: int = 0,
+    skipped: Counter | None = None,
+    include_flagged: bool = False,
 ) -> list[dict]:
     persona_path = directory / "persona.json"
     calls_path = directory / "llm_calls.json"
@@ -489,10 +511,18 @@ def convert_session(
         return []
     if not isinstance(calls, list):
         return []
-    source = str(directory.relative_to(repo_root()))
+    try:
+        source = str(directory.resolve().relative_to(repo_root()))
+    except ValueError:
+        source = str(directory.resolve())
     samples = []
     for call in calls:
         if not isinstance(call, dict):
+            continue
+        reason = call_skip_reason(call)
+        if reason and not include_flagged:
+            if skipped is not None:
+                skipped[reason] += 1
             continue
         sample = call_to_sample(
             call,
@@ -540,10 +570,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit-sessions", type=int, default=0)
     parser.add_argument("--limit-samples", type=int, default=0)
     parser.add_argument("--preview-template", action="store_true")
+    parser.add_argument(
+        "--include-flagged",
+        action="store_true",
+        help="also convert calls marked failed/incomplete/model_mismatch (default: skip)",
+    )
     args = parser.parse_args(argv)
 
     root = repo_root()
-    input_root = args.input or constructed_root(root)
+    input_root = (args.input or constructed_root(root)).resolve()
     output = args.output or (
         root / "data" / "paper_trail" / "datasets" / "sft" / "train.jsonl"
     )
@@ -559,20 +594,25 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[dict] = []
     sessions = 0
     skipped = 0
+    flagged: Counter = Counter()
     for directory in iter_session_dirs(input_root):
+        flagged_before = sum(flagged.values())
         samples = convert_session(
             directory,
             include_thinking=args.include_thinking,
             prompt_versions=versions,
             tokenizer=tokenizer,
             max_tokens=args.max_tokens,
+            skipped=flagged,
+            include_flagged=args.include_flagged,
         )
         calls_path = directory / "llm_calls.json"
         try:
             n_calls = len(json.loads(calls_path.read_text())) if calls_path.is_file() else 0
         except (OSError, ValueError):
             n_calls = 0
-        skipped += max(0, n_calls - len(samples))
+        newly_flagged = sum(flagged.values()) - flagged_before
+        skipped += max(0, n_calls - len(samples) - newly_flagged)
         if not samples:
             continue
         sessions += 1
@@ -595,6 +635,8 @@ def main(argv: list[str] | None = None) -> int:
         "sessions": sessions,
         "samples": len(rows),
         "skipped_over_budget_or_empty": skipped,
+        "skipped_flagged": dict(flagged),
+        "include_flagged": args.include_flagged,
         "include_thinking": args.include_thinking,
         "max_tokens": args.max_tokens,
         "prompt_versions": sorted(versions) if versions else None,

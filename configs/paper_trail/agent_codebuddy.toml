@@ -1,0 +1,28 @@
+# 小埋 on CodeBuddy Code CLI (headless). No DeepSeek API key is needed: model calls
+# are billed to the account logged in to `codebuddy`. Run `codebuddy` once to log in.
+cli = "codebuddy"
+
+# Teacher (小埋). Pinned via --model and --settings, independent of the CLI's global defaults.
+model = "deepseek-v4.1-flash"
+reasoning_effort = "high"
+
+# Virtual user. Its replies only become user turns, never training targets.
+user_model = "deepseek-v4.1-flash"
+user_reasoning_effort = "low"
+
+# Seconds per CLI invocation (one 小埋 turn may include several tool rounds).
+turn_timeout = 900
+user_timeout = 180
+
+# 0 = do not pass --max-turns to the CLI.
+max_turns = 0
+
+# Keep large MCP results in the model context instead of a file placeholder (KB).
+tool_result_threshold_kb = 1024
+
+# Keep the CLI's own transcripts under ~/.codebuddy/projects/ after each session.
+keep_cli_projects = false
+
+# Read by the MCP server for the shared Hugging Face cache.
+cache_feed_ttl = 900
+cache_paper_ttl = 86400

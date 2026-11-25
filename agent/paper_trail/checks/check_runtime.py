@@ -392,6 +392,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(len(llm_calls), 2)
             self.assertIn("messages", llm_calls[0]["request"])
             self.assertEqual(llm_calls[0]["turn_index"], 0)
+            self.assertEqual({call["status"] for call in llm_calls}, {"completed"})
             chain = json.loads((session.directory / "dialogue_chain.json").read_text())
             self.assertEqual(chain["turn_count"], 2)
             self.assertEqual(chain["turns"][0]["user"]["text"], "Find memory papers")
@@ -408,6 +409,52 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 await restored.close()
             await session.agent.model.client.close()
             await session.close()
+
+
+class MeteredStatusChecks(unittest.IsolatedAsyncioTestCase):
+    """llm_calls status lets to_sft.py drop half-finished replies."""
+
+    def model(self):
+        from paper_trail.runtime import MeteredModel
+
+        model = MeteredModel.__new__(MeteredModel)
+        model.model_name = "mock"
+        model.stream = True
+        model.reset_metrics()
+        model.llm_calls = []
+        model.turn_index = 0
+        return model
+
+    async def test_interrupted_stream_is_incomplete_and_failure_is_failed(self):
+        from agentscope.model import OpenAIChatModel
+
+        class Chunk:
+            usage = None
+            content = [{"type": "text", "text": "half"}]
+
+        async def broken_stream():
+            yield Chunk()
+            raise RuntimeError("connection reset")
+
+        async def returns_stream(self, *args, **kwargs):
+            return broken_stream()
+
+        async def raises(self, *args, **kwargs):
+            raise RuntimeError("401")
+
+        model = self.model()
+        with patch.object(OpenAIChatModel, "__call__", returns_stream):
+            stream = await model([{"role": "user", "content": "hi"}])
+            with self.assertRaises(RuntimeError):
+                async for _ in stream:
+                    pass
+        self.assertEqual(model.llm_calls[0]["status"], "incomplete")
+        self.assertEqual(model.llm_calls[0]["response"]["text"], "half")
+
+        with patch.object(OpenAIChatModel, "__call__", raises):
+            with self.assertRaises(RuntimeError):
+                await model([{"role": "user", "content": "hi"}])
+        self.assertEqual(model.llm_calls[1]["status"], "failed")
 
 
 if __name__ == "__main__":

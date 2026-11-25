@@ -2,18 +2,35 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sys
+import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from paper_trail_data.to_sft import (
     assistant_from_response,
+    call_skip_reason,
     call_to_sample,
+    convert_session,
     normalize_message,
     normalize_tool_calls,
 )
+
+
+def simple_call(index: int, **extra) -> dict:
+    return {
+        "call_index": index,
+        "turn_index": 0,
+        "model": "m",
+        "request": {"messages": [{"role": "user", "content": "hi"}], "tools": []},
+        "response": {"text": f"reply {index}", "tool_calls": []},
+        **extra,
+    }
 
 
 class ToSftTests(unittest.TestCase):
@@ -109,6 +126,48 @@ class ToSftTests(unittest.TestCase):
         self.assertEqual(
             sample["messages"][-1]["tool_calls"][0]["function"]["name"], "daily_papers"
         )
+
+    def test_flagged_calls_are_skipped_but_old_records_kept(self):
+        self.assertIsNone(call_skip_reason(simple_call(0)))
+        self.assertIsNone(call_skip_reason(simple_call(0, status="completed")))
+        self.assertEqual(call_skip_reason(simple_call(0, status="incomplete")), "status_incomplete")
+        self.assertEqual(call_skip_reason(simple_call(0, status="running")), "status_running")
+        self.assertEqual(call_skip_reason(simple_call(0, model_mismatch=True)), "model_mismatch")
+        self.assertEqual(
+            call_skip_reason(simple_call(0, exclude_reason="missing_tool_result_in_context")),
+            "missing_tool_result_in_context",
+        )
+
+    def test_convert_session_counts_skips_and_accepts_relative_paths(self):
+        calls = [
+            simple_call(0),
+            simple_call(1, status="completed"),
+            simple_call(2, status="incomplete"),
+            simple_call(3, status="completed", model_mismatch=True,
+                        exclude_reason="model_mismatch"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ("constructed__p__" + "a" * 32)
+            directory.mkdir()
+            (directory / "llm_calls.json").write_text(json.dumps(calls))
+            skipped: Counter = Counter()
+            previous = os.getcwd()
+            os.chdir(tmp)
+            try:
+                relative = Path(directory.name)
+                samples = convert_session(
+                    relative, include_thinking=False, prompt_versions=None, skipped=skipped
+                )
+                everything = convert_session(
+                    relative, include_thinking=False, prompt_versions=None,
+                    include_flagged=True,
+                )
+            finally:
+                os.chdir(previous)
+        self.assertEqual([s["call_index"] for s in samples], [0, 1])
+        self.assertEqual(skipped, Counter({"status_incomplete": 1, "model_mismatch": 1}))
+        self.assertEqual(len(everything), 4)
+        self.assertTrue(samples[0]["source"].endswith(directory.name))
 
 
 if __name__ == "__main__":

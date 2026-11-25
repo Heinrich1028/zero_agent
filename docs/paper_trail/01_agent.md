@@ -9,7 +9,7 @@
 ```bash
 cp configs/paper_trail/.env.example configs/paper_trail/.env
 # 填写 DEEPSEEK_API_KEY；可选 HF_TOKEN 以提高 Hugging Face 限额
-uv sync --project agent --directory agent
+uv sync --directory agent
 ```
 
 配置见 [configs/paper_trail/agent.toml](../../configs/paper_trail/agent.toml)：当前教师模型为 `deepseek-v4-flash`。本地 SFT 推理改用 [agent_sft.toml](../../configs/paper_trail/agent_sft.toml)，通过环境变量 `PAPER_TRAIL_AGENT_CONFIG` 或 `python interface/run_paper_trail.py --sft` 切换。
@@ -38,7 +38,7 @@ uv sync --project agent --directory agent
 每轮对话还会写入：
 
 - `trajectory.json`：AgentScope message 轨迹
-- `llm_calls.json`：发给 DeepSeek 的请求与解析后的回复
+- `llm_calls.json`：发给 DeepSeek 的请求与解析后的回复；`status` 记录 `completed` / `failed` / `incomplete`，转 SFT 时跳过未完成的调用
 - `dialogue_chain.json`：按「用户一句 + 小埋一轮」对齐的 SFT 友好链路
 
 蒸馏采集见 [02_dataset.md](02_dataset.md)。
@@ -100,3 +100,43 @@ uv run --project agent agent/paper_trail/simple/code001_fakeuser.py --category i
 VS Code 调试：在“运行和调试”中选择 `PaperTrail: 调试 code001_fakeuser`，按 F5。默认参数为 `--turns 3 --seed 42`，可在 [.vscode/launch.json](../../.vscode/launch.json) 的 `args` 中修改；解释器和环境配置沿用 `code001` 的调试入口。
 
 两个教学脚本的调试入口在 `NO_PROXY` / `no_proxy` 中加入 `api.deepseek.com,huggingface.co,hf.co`，让模型和论文工具直连，避免 VS Code 继承的不可用代理导致模型 `APIConnectionError` 或工具“网络请求失败”；其他域名仍沿用原有代理配置。若修改 API 域名，需要同步调整此项。
+
+## CodeBuddy CLI 教师：MCP 工具服务（进行中）
+
+目标：不走 DeepSeek API，改用 CodeBuddy Code CLI（无头模式）背后的模型充当教师，在与小埋相同的工具环境里采集轨迹。CLI 只能通过 MCP 接入自定义工具，所以先把 5 个论文工具包装成 MCP 服务。原有 AgentScope + DeepSeek 方式保持不变，CodeBuddy 是新增的采集后端，用法见 [02_dataset.md](02_dataset.md#codebuddy-cli-后端不走-deepseek-api)。
+
+- [x] [codebuddy/mcp_server.py](../../agent/paper_trail/codebuddy/mcp_server.py)：stdio MCP 服务，复用 `PaperTools`、磁盘缓存和 AgentScope 生成的原工具 schema；每次调用追加写入 JSONL 日志。
+- [x] [checks/check_mcp_server.py](../../agent/paper_trail/checks/check_mcp_server.py)：离线检查（内存 MCP 会话 + 模拟 HF 响应，不调模型、不联网）。
+- [x] [codebuddy/session.py](../../agent/paper_trail/codebuddy/session.py)、[convert.py](../../agent/paper_trail/codebuddy/convert.py)、[virtual_user.py](../../agent/paper_trail/codebuddy/virtual_user.py)：CLI 会话驱动、CLI 输出 → 原格式记录、走 CLI 的虚拟用户；`collect.py --backend codebuddy`。
+- [x] [checks/check_codebuddy.py](../../agent/paper_trail/checks/check_codebuddy.py)：用模拟 CLI 输出离线检查转换、`to_sft.py` 兼容、会话落盘、续聊与失败处理。
+- [x] 真实小样试跑：1 场 3 轮，6 次模型调用均为 `deepseek-v4.1-flash`，约 3.1 积分；raw 重建与落盘一致，转出 6 条 SFT 样本。
+- [x] 失败处理：失败轮只记用户发言；缺失或变化的 CLI 会话 ID 按失败处理；超时杀掉 CLI 整个进程组；raw 日志额外脱敏 `CODEBUDDY_*` 凭证与 Bearer 令牌。
+- [x] CLI 输出改写临时文件，修复后期轮次 JSON 在 64KB 处被截断；采集支持单场失败重试与隔离、按 seed 断点续跑、`--batches`（见 [02_dataset.md](02_dataset.md#失败处理与断点续跑)）。
+- [ ] 批量采集（seed 101–103 已完成，104 部分完成）。
+
+小埋的系统提示已提取为 `runtime.SYSTEM_PROMPT` / `runtime.system_prompt()`，两种后端共用同一份。
+
+与原小埋保持一致的约定：
+
+| 项目 | 做法 |
+| --- | --- |
+| 工具名、描述、参数 | 由 AgentScope `Toolkit` 从 `tools.py` 生成，与原 Agent 发给模型的 schema 完全相同；CLI 中显示为 `mcp__papers__<工具名>` |
+| 参数错误 | 不做 MCP 层校验，由 `tools.py` 返回原有的 `{"ok": false, ...}` |
+| 工具异常 | 以普通文本 `Error: ...` 返回，与 AgentScope `Toolkit` 一致 |
+| 并发 | 工具声明 `readOnlyHint`，CLI 可在同一轮并发执行，对应原小埋的 `parallel_tool_calls=True` |
+| 缓存 | 共用 `data/paper_trail/cache/`，TTL 读 `agent.toml`，不需要 DeepSeek 密钥 |
+
+服务由 CLI 按 `--mcp-config` 自动拉起。生成配置（路径按仓库根目录解析，写成绝对路径）：
+
+```bash
+agent/.venv/bin/python -m paper_trail.codebuddy.mcp_server \
+  --print-config --log /tmp/cb_probe/mcp_tools.jsonl > /tmp/cb_probe/mcp.json
+```
+
+日志每行一次调用：`seq`、`tool`、`arguments`、`ok`、`error`、`output`、耗时与服务进程号，密钥脱敏。stdio 传输用 stdout 承载协议消息，服务端代码不要向 stdout 打印。
+
+检查：
+
+```bash
+agent/.venv/bin/python -m unittest paper_trail.checks.check_mcp_server paper_trail.checks.check_codebuddy
+```
