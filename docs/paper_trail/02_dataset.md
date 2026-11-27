@@ -112,14 +112,16 @@ CLI 的输出先写进临时文件，进程退出后再读取。不能用管道�
 - CLI 没返回会话 ID，或续聊时返回了另一个会话 ID（模型看不到前文），该轮按失败处理；
 - 不是配置教师模型的步骤标 `exclude_reason=model_mismatch`；某个工具结果缺失后，之后上下文里都带着占位文本，这些步骤标 `missing_tool_result_in_context`。`to_sft.py` 默认跳过它们。
 
-转 SFT 时指定输入输出目录，不覆盖 DeepSeek 数据集：
+转 SFT 时指定输入输出目录，不覆盖 DeepSeek 数据集；`--max-tokens` 与训练的 `max_length` 一致（规则见下文"批量采集日志转换"）：
 
 ```bash
 cd training/paper_trail && uv run python ../../dataset/paper_trail_data/to_sft.py \
   --input ../../data/paper_trail/constructed_codebuddy \
-  --output ../../data/paper_trail/datasets/sft_codebuddy/train.jsonl \
-  --max-tokens 65536 --model ../../model/Qwen/Qwen3.5-4B
+  --output ../../data/paper_trail/datasets/sft_codebuddy_16k/train.jsonl \
+  --max-tokens 16384 --model ../../model/Qwen/Qwen3.5-4B
 ```
+
+被补采会话取代的残缺会话（manifest 的 `collect_status.superseded_by` 不为空）默认跳过，记在输出 manifest 的 `skipped_sessions`；`--include-superseded` 可保留。
 
 与 DeepSeek 后端的差异：虚拟用户无法设置 `max_tokens` 和温度，长度靠原有的改写规则和硬截断控制；改写时把初稿和改写要求合成一条提示。教师实际收到的工具结果外面多一层 MCP 内容数组的 JSON 包装，样本里还原为原文。
 
@@ -175,17 +177,32 @@ training/paper_trail/.venv/bin/python agent/paper_trail/simple/code002_to_sft.py
 
 ### 批量采集日志转换
 
-把 `llm_calls.json` 转成 Qwen3.5 可用的对话样本（含 tools schema；**默认去掉 teacher thinking**）：
+把 `llm_calls.json` 转成 Qwen3.5 可用的 SFT 样本（含 tools schema；**默认去掉 teacher thinking**）：
 
 ```bash
-# 默认：去 thinking / reason / reasoning_content；按 64k token 预算智能压缩（先压旧 tool，再丢旧轮，不切最终 assistant）
+# 在训练环境里运行，--model 用于精确计算长度；--max-tokens 与训练 max_length 一致
 cd training/paper_trail && uv run python ../../dataset/paper_trail_data/to_sft.py \
-  --max-tokens 65536 \
+  --max-tokens 16384 \
   --model ../../model/Qwen/Qwen3.5-4B
 
-interface/.venv/bin/python dataset/paper_trail_data/check_to_sft.py
+agent/.venv/bin/python dataset/paper_trail_data/check_to_sft.py
 ```
 
-输出：`data/paper_trail/datasets/sft/train.jsonl`。训练见 [03_training.md](03_training.md)。
+输出：`data/paper_trail/datasets/sft/train.jsonl` 和同名 `.manifest.json`。训练见 [03_training.md](03_training.md)。
+
+**样本格式（默认 `--format prompt_completion`）：** 一次教师调用对应一行。`prompt` 是本次调用前的全部消息，`completion` 只有本次输出这一条，此外还有 `tools`、`chat_template_kwargs`（`enable_thinking=false`）、来源信息和 `fit`。TRL 只对 completion 计算 loss；历史里的 assistant 只作输入，它们在各自那次调用的样本里训练，每条输出只学一次。`--format messages` 输出旧格式，与 `assistant_only_loss=True` 搭配时会重复训练历史回复。
+
+**清洗：** 去掉 reasoning；带 tool_calls 的 assistant（历史和本次输出都算）清空正文，只保留结构化调用，与 code002 一致，`--keep-tool-call-text` 可保留。
+
+**长度：** 每条样本在转换时就放进 `--max-tokens`，训练时不再截断。传 `--model` 时按训练方式（带 tools、关闭思考）渲染后计数；不传则按 1.6 字符/token 估算，只适合本机粗看。超长时按顺序处理：
+
+1. 当前轮不动：从最后一条用户消息到本次输出，以及系统提示和 tools；
+2. 从最早的轮次开始"折叠"：旧轮只留用户消息和该轮最终回答，去掉中间的工具调用和工具返回，折叠到放得下为止；
+3. 全部折叠仍超长，从最早的轮次开始整轮丢弃；
+4. 当前轮本身超长，整条样本丢弃（`current_turn_over_budget`）。
+
+有分词器时还会检查 prompt 是否为完整序列的 token 前缀（TRL 按这个前缀切分 completion，对不上只给警告），不一致的样本丢弃（`prefix_mismatch`）。
+
+**manifest 统计：** `fit`（`unchanged` / `folded` / `dropped_turns` 各多少条）、`tokens`（p50 / p90 / max）、`dropped`（按原因）、`skipped_flagged`、`skipped_sessions`、`length_measured_by`。每条样本的 `fit` 记录本条折叠和丢弃的轮数以及最终 token 数。
 
 采集时标记为未完成的调用默认跳过，不当训练目标：`status` 为 `running` / `failed` / `incomplete`（DeepSeek 流式中途断开时已记下半截回复），或带 `model_mismatch` / `exclude_reason`。跳过数量按原因写进输出 manifest 的 `skipped_flagged`；排查时可加 `--include-flagged` 全部保留。早于这些字段的旧记录没有标记，照常转换。`--input` / `--output` 的相对路径按执行目录解析。

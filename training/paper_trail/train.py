@@ -216,6 +216,17 @@ def main(argv: list[str] | None = None) -> int:
     patch_trl_chunked_ce_for_partial_forward()
 
     dataset = load_dataset("json", data_files=str(data_path), split="train")
+    # to_sft.py writes prompt/completion by default: TRL then supervises only the
+    # completion (this call's output); history assistant turns are trained in their
+    # own samples. Legacy `messages` files keep the old all-assistant mask.
+    prompt_completion = {"prompt", "completion"} <= set(dataset.column_names)
+    message_columns = ("prompt", "completion") if prompt_completion else ("messages",)
+    print(
+        "supervision="
+        + ("completion_only (this call's output)" if prompt_completion
+           else "assistant_only (legacy messages: history assistant turns are re-trained)"),
+        flush=True,
+    )
 
     def _force_no_thinking(example):
         # Qwen3.5 nothinking mode for SFT tokenization.
@@ -223,24 +234,25 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["enable_thinking"] = False
         example["chat_template_kwargs"] = kwargs
         # Defense in depth: drop any residual teacher thinking fields.
-        messages = []
-        for message in example.get("messages") or []:
-            if not isinstance(message, dict):
-                continue
-            cleaned = {
-                key: value
-                for key, value in message.items()
-                if key
-                not in {
-                    "reasoning_content",
-                    "thinking",
-                    "reason",
-                    "reasoning",
-                    "reasoning_details",
+        for column in message_columns:
+            messages = []
+            for message in example.get(column) or []:
+                if not isinstance(message, dict):
+                    continue
+                cleaned = {
+                    key: value
+                    for key, value in message.items()
+                    if key
+                    not in {
+                        "reasoning_content",
+                        "thinking",
+                        "reason",
+                        "reasoning",
+                        "reasoning_details",
+                    }
                 }
-            }
-            messages.append(cleaned)
-        example["messages"] = messages
+                messages.append(cleaned)
+            example[column] = messages
         return example
 
     dataset = dataset.map(_force_no_thinking, desc="Force Qwen nothinking")
@@ -254,6 +266,9 @@ def main(argv: list[str] | None = None) -> int:
         tokenizer.pad_token = tokenizer.eos_token
 
     row0 = dataset[0]
+    row0_messages = (
+        row0["prompt"] + row0["completion"] if prompt_completion else row0["messages"]
+    )
     preview_kwargs = {
         "tools": row0.get("tools") or None,
         "tokenize": False,
@@ -261,12 +276,12 @@ def main(argv: list[str] | None = None) -> int:
     }
     try:
         preview = tokenizer.apply_chat_template(
-            row0["messages"],
+            row0_messages,
             enable_thinking=False,
             **preview_kwargs,
         )
     except TypeError:
-        preview = tokenizer.apply_chat_template(row0["messages"], **preview_kwargs)
+        preview = tokenizer.apply_chat_template(row0_messages, **preview_kwargs)
     output_dir.mkdir(parents=True, exist_ok=True)
     preview_path = output_dir / "template_preview.txt"
     preview_path.write_text(preview)
@@ -298,7 +313,11 @@ def main(argv: list[str] | None = None) -> int:
         bf16=bool(train_cfg.get("bf16", True)),
         max_length=max_length,
         packing=False,
-        assistant_only_loss=True,
+        # prompt/completion: mask = everything after the prompt tokens (same as the
+        # code002 loss-mask demo). Turning assistant_only_loss on as well would swap
+        # in TRL's generation-marker template; keep it only for legacy files.
+        assistant_only_loss=not prompt_completion,
+        completion_only_loss=True if prompt_completion else None,
         dataset_text_field=None,
         report_to=list(train_cfg.get("report_to") or []),
         gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),

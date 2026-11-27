@@ -2,20 +2,31 @@
 
 Design notes
 ------------
-- One sample = one teacher llm_call: full request.messages history + target assistant.
-  That preserves before/after tool-call context (not a single isolated utterance).
+- One sample = one teacher llm_call: full request.messages history + this call's
+  assistant output. Only that output is supervised: the default output format is
+  TRL prompt/completion (prompt = history, completion = this output). History
+  assistant turns are supervised in their own samples, not again here.
 - Strip DeepSeek-Flash thinking fields (response.thinking / message.reasoning_content /
   content blocks type=thinking / reason / reasoning). Default: no thinking in SFT.
-- Never mid-cut the target assistant. If over budget: shrink oldest tool payloads first,
-  then drop oldest dialogue turns as whole units (user + following assistant/tool).
+- Assistant messages that call tools keep only the structured calls; their short
+  narration is cleared in history and target alike (--keep-tool-call-text keeps it).
+- Fit every sample under --max-tokens (= training max_length) so training never
+  truncates. The current turn (last user message .. target) is never modified.
+  Over budget: fold old turns oldest-first (keep the user message and the final
+  reply, drop the tool steps), then drop the oldest folded turns. A sample whose
+  current turn alone is over budget is dropped.
+- Length is measured with the real tokenizer when --model is given (rendered like
+  training: tools, enable_thinking); otherwise estimated at 1.6 chars/token.
 - Skip calls the collector flagged (status running/failed/incomplete, model_mismatch,
   exclude_reason) unless --include-flagged; older records without these fields are kept.
+- Skip sessions superseded by a re-collected session unless --include-superseded.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -128,14 +139,6 @@ def normalize_tool_calls(tool_calls: list | None) -> list[dict]:
             }
         )
     return out
-
-
-def soft_truncate(text: str, max_chars: int) -> str:
-    """Truncate tool payload only; keeps a clear marker. Not used on assistant targets."""
-    if max_chars <= 0 or len(text) <= max_chars:
-        return text
-    keep = max(0, max_chars - 48)
-    return text[:keep] + "\n…[tool_truncated]"
 
 
 def strip_thinking_fields(message: dict) -> dict:
@@ -267,6 +270,28 @@ def approx_message_chars(messages: list[dict], tools: list[dict] | None = None) 
     return total
 
 
+def render_text(
+    messages: list[dict],
+    tools: list[dict] | None,
+    tokenizer,
+    *,
+    enable_thinking: bool,
+    add_generation_prompt: bool = False,
+) -> str:
+    """Render like training: original template, real tools, thinking switch."""
+    kwargs = {
+        "tokenize": False,
+        "add_generation_prompt": add_generation_prompt,
+        "tools": tools or None,
+    }
+    try:
+        return tokenizer.apply_chat_template(
+            messages, enable_thinking=enable_thinking, **kwargs
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(messages, **kwargs)
+
+
 def render_length(
     messages: list[dict],
     tools: list[dict] | None,
@@ -274,18 +299,63 @@ def render_length(
     *,
     enable_thinking: bool,
 ) -> int:
-    kwargs = {
-        "tokenize": False,
-        "add_generation_prompt": False,
-        "tools": tools or None,
-    }
-    try:
-        text = tokenizer.apply_chat_template(
-            messages, enable_thinking=enable_thinking, **kwargs
-        )
-    except TypeError:
-        text = tokenizer.apply_chat_template(messages, **kwargs)
+    text = render_text(messages, tools, tokenizer, enable_thinking=enable_thinking)
     return len(tokenizer.encode(text, add_special_tokens=False))
+
+
+DEFAULT_MAX_TOKENS = 16384
+FALLBACK_CHARS_PER_TOKEN = 1.6
+
+
+class LengthMeter:
+    """Sample length as training sees it: exact with a tokenizer, else a char estimate.
+
+    1.6 chars/token over-counts English tool payloads (~3.7 measured) but is close
+    for Chinese replies (~1.8), so the estimate is a fallback, not a guarantee.
+    """
+
+    def __init__(
+        self,
+        tokenizer=None,
+        *,
+        enable_thinking: bool = False,
+        chars_per_token: float = FALLBACK_CHARS_PER_TOKEN,
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.enable_thinking = enable_thinking
+        self.chars_per_token = chars_per_token
+
+    @property
+    def method(self) -> str:
+        return "tokenizer" if self.tokenizer is not None else "chars"
+
+    def _ids(self, messages, tools, *, add_generation_prompt: bool = False) -> list[int]:
+        text = render_text(
+            messages,
+            tools,
+            self.tokenizer,
+            enable_thinking=self.enable_thinking,
+            add_generation_prompt=add_generation_prompt,
+        )
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    def total(self, messages: list[dict], tools: list[dict] | None) -> int:
+        if self.tokenizer is None:
+            return math.ceil(approx_message_chars(messages, tools) / self.chars_per_token)
+        return len(self._ids(messages, tools))
+
+    def completion_problem(self, messages: list[dict], tools: list[dict] | None) -> str | None:
+        """Tokenizer only. TRL masks the completion as "everything after the prompt
+        tokens" and merely warns when the prompt is not an exact prefix."""
+        if self.tokenizer is None:
+            return None
+        full = self._ids(messages, tools)
+        prompt = self._ids(messages[:-1], tools, add_generation_prompt=True)
+        if full[: len(prompt)] != prompt:
+            return "prefix_mismatch"
+        if len(full) <= len(prompt):
+            return "empty_completion"
+        return None
 
 
 def _turn_boundaries(messages: list[dict]) -> list[tuple[int, int]]:
@@ -304,92 +374,99 @@ def _turn_boundaries(messages: list[dict]) -> list[tuple[int, int]]:
     return spans
 
 
-def fit_messages_to_budget(
+def current_turn_start(messages: list[dict]) -> int | None:
+    """Index of the last user message: the current turn runs from it to the target."""
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("role") == "user":
+            return index
+    return None
+
+
+def fold_turn(turn: list[dict]) -> list[dict]:
+    """Old turn -> its user message + final reply; tool calls and results removed."""
+    replies = [
+        message
+        for message in turn[1:]
+        if message.get("role") == "assistant"
+        and not message.get("tool_calls")
+        and str(message.get("content") or "").strip()
+    ]
+    return turn[:1] + replies[-1:]
+
+
+def fit_messages(
     messages: list[dict],
     tools: list[dict] | None,
     *,
     max_tokens: int,
-    tokenizer=None,
-    enable_thinking: bool = False,
-    min_tool_chars: int = 512,
-    chars_per_token: float = 1.6,
-) -> list[dict] | None:
-    """Shrink context without cutting the final assistant target mid-content.
+    meter: LengthMeter,
+) -> tuple[list[dict] | None, dict]:
+    """Fit one sample under max_tokens without touching the current turn.
 
-    Uses a fast character budget first. Optional tokenizer does at most one exact
-    verification at the end (no per-step tokenize loops).
+    Order: fold old turns oldest-first (fewest folds that fit), then drop the oldest
+    folded turns. Returns (messages, fit); messages is None when the current turn
+    alone is over budget, with the reason in fit["status"].
     """
-    if not messages or messages[-1].get("role") != "assistant":
-        return None
-    fitted = [dict(message) for message in messages]
-    char_budget = int(max_tokens * chars_per_token)
+    fit = {
+        "status": "unchanged",
+        "folded_turns": 0,
+        "dropped_turns": 0,
+        "tokens": meter.total(messages, tools),
+        "measured_by": meter.method,
+    }
+    if max_tokens <= 0 or fit["tokens"] <= max_tokens:
+        return messages, fit
 
-    def over_chars() -> bool:
-        return approx_message_chars(fitted, tools) > char_budget
+    start = current_turn_start(messages)
+    if start is None:
+        fit["status"] = "current_turn_over_budget"
+        return None, fit
+    spans = _turn_boundaries(messages[:start])
+    first = spans[0][0] if spans else start
+    head, current = messages[:first], messages[start:]
+    if meter.total(head + current, tools) > max_tokens:
+        fit["status"] = "current_turn_over_budget"
+        return None, fit
 
-    if not over_chars():
-        return fitted
+    old = [messages[a:b] for a, b in spans]
+    folded = [fold_turn(turn) for turn in old]
+    cache: dict[tuple[int, int], int] = {}
 
-    # 1) Prefer compressing oldest tool payloads (never the target assistant).
-    guard = 0
-    while over_chars() and guard < 64:
-        guard += 1
-        changed = False
-        for message in fitted[:-1]:
-            if message.get("role") != "tool":
-                continue
-            content = str(message.get("content") or "")
-            if len(content) <= min_tool_chars:
-                continue
-            message["content"] = soft_truncate(
-                content, max(min_tool_chars, len(content) // 2)
-            )
-            changed = True
-            if not over_chars():
-                break
-        if not changed:
-            break
+    def build(n_folded: int, n_dropped: int) -> list[dict]:
+        turns = folded[:n_folded] + old[n_folded:]
+        return head + [m for turn in turns[n_dropped:] for m in turn] + current
 
-    # 2) Drop oldest full turns (user + following assistant/tool), keep latest context.
-    guard = 0
-    while over_chars() and guard < 64:
-        guard += 1
-        spans = _turn_boundaries(fitted)
-        if len(spans) <= 1:
-            break
-        drop_start, drop_end = spans[0]
-        del fitted[drop_start:drop_end]
-        if messages[0].get("role") == "system" and (
-            not fitted or fitted[0].get("role") != "system"
-        ):
-            fitted.insert(0, dict(messages[0]))
+    def fits(n_folded: int, n_dropped: int) -> bool:
+        key = (n_folded, n_dropped)
+        if key not in cache:
+            cache[key] = meter.total(build(n_folded, n_dropped), tools)
+        return cache[key] <= max_tokens
 
-    if over_chars():
-        return None
+    def smallest(lo: int, hi: int, ok) -> int:
+        # Length only shrinks as more turns are folded / dropped, and ok(hi) holds.
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if ok(mid):
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
 
-    if tokenizer is not None:
-        try:
-            n_tokens = render_length(
-                fitted, tools, tokenizer, enable_thinking=enable_thinking
-            )
-        except Exception:
-            return fitted
-        if n_tokens > max_tokens:
-            # One more aggressive tool shrink pass, then re-check once.
-            for message in fitted[:-1]:
-                if message.get("role") == "tool":
-                    content = str(message.get("content") or "")
-                    if len(content) > min_tool_chars:
-                        message["content"] = soft_truncate(content, min_tool_chars)
-            try:
-                n_tokens = render_length(
-                    fitted, tools, tokenizer, enable_thinking=enable_thinking
-                )
-            except Exception:
-                return fitted
-            if n_tokens > max_tokens:
-                return None
-    return fitted
+    n_turns = len(old)
+    if fits(n_turns, 0):
+        n_folded = smallest(1, n_turns, lambda k: fits(k, 0))
+        n_dropped = 0
+    else:
+        n_folded = n_turns
+        n_dropped = smallest(1, n_turns, lambda d: fits(n_turns, d))
+    fitted = build(n_folded, n_dropped)
+    fit["status"] = "dropped_turns" if n_dropped else "folded"
+    fit["folded_turns"] = sum(
+        f != o for f, o in zip(folded[n_dropped:n_folded], old[n_dropped:n_folded])
+    )
+    fit["dropped_turns"] = n_dropped
+    fit["tokens"] = cache.get((n_folded, n_dropped)) or meter.total(fitted, tools)
+    return fitted, fit
 
 
 # Collectors mark calls that must not become training targets. Records written
@@ -409,6 +486,13 @@ def call_skip_reason(call: dict) -> str | None:
     return None
 
 
+def clear_tool_call_text(messages: list[dict]) -> None:
+    """Assistant messages that call tools keep only the structured calls."""
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            message["content"] = ""
+
+
 def call_to_sample(
     call: dict,
     *,
@@ -417,11 +501,25 @@ def call_to_sample(
     include_thinking: bool,
     tokenizer=None,
     max_tokens: int = 0,
+    keep_tool_call_text: bool = False,
+    meter: LengthMeter | None = None,
+    dropped: Counter | None = None,
 ) -> dict | None:
+    """One llm_call -> one sample in messages form (history + this output last).
+
+    max_tokens <= 0 keeps the full history. Returns None when the call yields no
+    usable sample; the reason is counted in `dropped` when given.
+    """
+
+    def drop(reason: str) -> None:
+        if dropped is not None:
+            dropped[reason] += 1
+        return None
+
     request = call.get("request") or {}
     messages_in = request.get("messages") or []
     if not isinstance(messages_in, list) or not messages_in:
-        return None
+        return drop("no_request_messages")
     messages: list[dict] = []
     for message in messages_in:
         if not isinstance(message, dict):
@@ -436,26 +534,22 @@ def call_to_sample(
         call.get("response"), include_thinking=include_thinking
     )
     if target is None:
-        return None
+        return drop("empty_target")
     if not include_thinking:
         target = strip_thinking_fields(target)
     messages.append(target)
+    if not keep_tool_call_text:
+        clear_tool_call_text(messages)
     tools = normalize_tools(request.get("tools"))
 
-    if max_tokens > 0:
-        approx_chars = approx_message_chars(messages, tools)
-        # Fast path: only shrink when clearly large (char proxy for tokens).
-        if approx_chars > int(max_tokens * 1.6):
-            fitted = fit_messages_to_budget(
-                messages,
-                tools,
-                max_tokens=max_tokens,
-                tokenizer=None,
-                enable_thinking=include_thinking,
-            )
-            if fitted is None:
-                return None
-            messages = fitted
+    if meter is None:
+        meter = LengthMeter(tokenizer, enable_thinking=include_thinking)
+    fitted, fit = fit_messages(messages, tools, max_tokens=max_tokens, meter=meter)
+    if fitted is None:
+        return drop(fit["status"])
+    problem = meter.completion_problem(fitted, tools)
+    if problem:
+        return drop(problem)
 
     sample = {
         "session_id": session_id,
@@ -463,12 +557,26 @@ def call_to_sample(
         "turn_index": call.get("turn_index"),
         "source": source,
         "teacher_model": call.get("model"),
-        "messages": messages,
+        "messages": fitted,
         "tools": tools,
         # Ensure Qwen template does not revive teacher thinking.
         "chat_template_kwargs": {"enable_thinking": bool(include_thinking)},
+        "fit": fit,
     }
     return sample
+
+
+SAMPLE_FORMATS = ("prompt_completion", "messages")
+
+
+def to_record(sample: dict, fmt: str = "prompt_completion") -> dict:
+    """Write form. prompt_completion: TRL supervises only the completion."""
+    if fmt == "messages":
+        return sample
+    record = {key: value for key, value in sample.items() if key != "messages"}
+    record["prompt"] = sample["messages"][:-1]
+    record["completion"] = sample["messages"][-1:]
+    return record
 
 
 def iter_session_dirs(root: Path):
@@ -488,6 +596,9 @@ def convert_session(
     max_tokens: int = 0,
     skipped: Counter | None = None,
     include_flagged: bool = False,
+    keep_tool_call_text: bool = False,
+    meter: LengthMeter | None = None,
+    dropped: Counter | None = None,
 ) -> list[dict]:
     persona_path = directory / "persona.json"
     calls_path = directory / "llm_calls.json"
@@ -531,10 +642,32 @@ def convert_session(
             include_thinking=include_thinking,
             tokenizer=tokenizer,
             max_tokens=max_tokens,
+            keep_tool_call_text=keep_tool_call_text,
+            meter=meter,
+            dropped=dropped,
         )
         if sample:
             samples.append(sample)
     return samples
+
+
+def session_skip_reason(directory: Path) -> str | None:
+    """A partial session replaced by a re-collected one duplicates its persona."""
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
+    status = manifest.get("collect_status") if isinstance(manifest, dict) else None
+    if isinstance(status, dict) and status.get("superseded_by"):
+        return "superseded"
+    return None
+
+
+def percentile(values: list[int], q: float) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(q * (len(ordered) - 1) + 0.5))]
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -549,6 +682,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument(
+        "--format",
+        choices=SAMPLE_FORMATS,
+        default="prompt_completion",
+        help="prompt_completion (default): TRL supervises only this call's output; "
+        "messages: legacy form (with assistant_only_loss it re-trains history)",
+    )
+    parser.add_argument(
         "--include-thinking",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -557,14 +697,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=65536,
-        help="fit each sample under this token budget without cutting target assistant",
+        default=DEFAULT_MAX_TOKENS,
+        help="fit every sample under this many tokens; keep equal to training "
+        "max_length (0 = keep full history)",
     )
     parser.add_argument(
         "--model",
         type=Path,
         default=None,
-        help="tokenizer path used for budget fitting / preview",
+        help="tokenizer dir; when given, lengths are measured exactly with it "
+        f"(otherwise estimated at {FALLBACK_CHARS_PER_TOKEN} chars/token)",
     )
     parser.add_argument("--prompt-version", action="append", default=None)
     parser.add_argument("--limit-sessions", type=int, default=0)
@@ -574,6 +716,16 @@ def main(argv: list[str] | None = None) -> int:
         "--include-flagged",
         action="store_true",
         help="also convert calls marked failed/incomplete/model_mismatch (default: skip)",
+    )
+    parser.add_argument(
+        "--include-superseded",
+        action="store_true",
+        help="also convert partial sessions superseded by a re-collected one (default: skip)",
+    )
+    parser.add_argument(
+        "--keep-tool-call-text",
+        action="store_true",
+        help="keep the narration of assistant messages that call tools (default: clear)",
     )
     args = parser.parse_args(argv)
 
@@ -586,40 +738,50 @@ def main(argv: list[str] | None = None) -> int:
     model_path = args.model or (root / "model" / "Qwen" / "Qwen3.5-4B")
 
     tokenizer = None
-    if args.preview_template:
+    if args.model is not None or args.preview_template:
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(str(model_path), trust_remote_code=True)
+    # Only an explicit --model drives length fitting; preview alone keeps the estimate.
+    meter = LengthMeter(
+        tokenizer if args.model is not None else None,
+        enable_thinking=args.include_thinking,
+    )
+    if meter.method == "chars" and args.max_tokens > 0:
+        print(
+            f"note: no --model, lengths estimated at {FALLBACK_CHARS_PER_TOKEN} chars/token",
+            flush=True,
+        )
 
     rows: list[dict] = []
     sessions = 0
-    skipped = 0
     flagged: Counter = Counter()
+    dropped: Counter = Counter()
+    skipped_sessions: dict[str, list[str]] = {}
     for directory in iter_session_dirs(input_root):
-        flagged_before = sum(flagged.values())
+        reason = None if args.include_superseded else session_skip_reason(directory)
+        if reason:
+            skipped_sessions.setdefault(reason, []).append(directory.name)
+            continue
         samples = convert_session(
             directory,
             include_thinking=args.include_thinking,
             prompt_versions=versions,
-            tokenizer=tokenizer,
             max_tokens=args.max_tokens,
             skipped=flagged,
             include_flagged=args.include_flagged,
+            keep_tool_call_text=args.keep_tool_call_text,
+            meter=meter,
+            dropped=dropped,
         )
-        calls_path = directory / "llm_calls.json"
-        try:
-            n_calls = len(json.loads(calls_path.read_text())) if calls_path.is_file() else 0
-        except (OSError, ValueError):
-            n_calls = 0
-        newly_flagged = sum(flagged.values()) - flagged_before
-        skipped += max(0, n_calls - len(samples) - newly_flagged)
         if not samples:
             continue
         sessions += 1
         rows.extend(samples)
-        if sessions % 20 == 0:
+        if sessions % 10 == 0:
             print(
-                f"progress sessions={sessions} samples={len(rows)} skipped≈{skipped}",
+                f"progress sessions={sessions} samples={len(rows)} "
+                f"dropped={sum(dropped.values())}",
                 flush=True,
             )
         if args.limit_sessions and sessions >= args.limit_sessions:
@@ -628,20 +790,41 @@ def main(argv: list[str] | None = None) -> int:
             rows = rows[: args.limit_samples]
             break
 
-    write_jsonl(output, rows)
+    write_jsonl(output, [to_record(row, args.format) for row in rows])
+    tokens = [row["fit"]["tokens"] for row in rows]
     manifest = {
         "input": str(input_root),
         "output": str(output),
+        "format": args.format,
         "sessions": sessions,
         "samples": len(rows),
-        "skipped_over_budget_or_empty": skipped,
-        "skipped_flagged": dict(flagged),
-        "include_flagged": args.include_flagged,
-        "include_thinking": args.include_thinking,
         "max_tokens": args.max_tokens,
+        "length_measured_by": meter.method,
+        "tokenizer": str(args.model.resolve()) if args.model is not None else None,
+        "fit": dict(Counter(row["fit"]["status"] for row in rows)),
+        "tokens": {
+            "p50": percentile(tokens, 0.5),
+            "p90": percentile(tokens, 0.9),
+            "max": max(tokens) if tokens else None,
+        },
+        "dropped": dict(dropped),
+        "skipped_flagged": dict(flagged),
+        "skipped_sessions": skipped_sessions,
+        "include_flagged": args.include_flagged,
+        "include_superseded": args.include_superseded,
+        "keep_tool_call_text": args.keep_tool_call_text,
+        "include_thinking": args.include_thinking,
         "prompt_versions": sorted(versions) if versions else None,
-        "mask_note": "TRL assistant_only_loss=True; thinking stripped unless --include-thinking.",
-        "context_note": "Each sample keeps full llm_call history; over-budget shrinks oldest tools/turns, never the target assistant.",
+        "mask_note": (
+            "prompt_completion: train with assistant_only_loss=False; TRL supervises "
+            "only the completion (this call's output). thinking stripped unless "
+            "--include-thinking."
+        ),
+        "context_note": (
+            "Current turn never modified. Over budget: fold old turns oldest-first "
+            "(user + final reply), then drop oldest turns; current turn over budget -> "
+            "sample dropped."
+        ),
     }
     output.with_suffix(".manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2)
@@ -650,21 +833,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.preview_template and rows:
         sample = rows[0]
-        try:
-            text = tokenizer.apply_chat_template(
-                sample["messages"],
-                tools=sample.get("tools") or None,
-                tokenize=False,
-                add_generation_prompt=False,
-                enable_thinking=bool(args.include_thinking),
-            )
-        except TypeError:
-            text = tokenizer.apply_chat_template(
-                sample["messages"],
-                tools=sample.get("tools") or None,
-                tokenize=False,
-                add_generation_prompt=False,
-            )
+        text = render_text(
+            sample["messages"],
+            sample.get("tools"),
+            tokenizer,
+            enable_thinking=bool(args.include_thinking),
+        )
         preview_path = output.with_suffix(".preview.txt")
         preview_path.write_text(text)
         print(f"preview_chars={len(text)} tokens≈{len(tokenizer.encode(text))} -> {preview_path}")

@@ -5,24 +5,24 @@
 ## 数据
 
 ```bash
-# 推荐：用训练环境的 transformers 做预算拟合；默认去掉 teacher thinking
+# 用训练环境的 transformers 精确计算长度；--max-tokens 与训练 max_length 一致
 cd training/paper_trail
 uv run python ../../dataset/paper_trail_data/to_sft.py \
-  --max-tokens 65536 \
+  --max-tokens 16384 \
   --model ../../model/Qwen/Qwen3.5-4B \
   --preview-template
 
 # 自检
-cd ../.. && interface/.venv/bin/python dataset/paper_trail_data/check_to_sft.py
+cd ../.. && agent/.venv/bin/python dataset/paper_trail_data/check_to_sft.py
 ```
 
-每条样本 = 一次 teacher `llm_calls` 的**完整前后文**（request.messages + 本步 assistant）+ `tools`。
+每条样本 = 一次 teacher `llm_calls`：`prompt` 为本次调用前的全部消息，`completion` 为本次输出，另带 `tools`。格式与长度规则见 [02_dataset.md](02_dataset.md#批量采集日志转换)。
 
-- Mask：TRL `assistant_only_loss=True`（只训 assistant / `<tool_call>`）
+- Mask：prompt/completion 格式下 `train.py` 设 `assistant_only_loss=False`、`completion_only_loss=True`，只训练本次输出（工具调用或回复正文），历史 assistant 只作上下文；与下文 code002 示例口径一致。旧的 `messages` 格式文件仍按 `assistant_only_loss=True` 训练，会重复监督历史回复。
 - **默认去掉** DeepSeek-Flash 的 `thinking` / `reasoning_content` / `reason`
 - 训练侧强制 Qwen3.5 **nothinking**（`enable_thinking=False`）
-- 超长时：先压缩最旧 tool，再丢旧轮；**不切开**最终 assistant
-- 去 thinking 后长度约 p50≈26k / p90≈33k / max≈42k（无 64k 样本）
+- 超长在转换时处理：当前轮不动，先折叠旧轮（只留用户消息和最终回答），再丢最早轮，当前轮本身超长则丢样本。训练时不再发生截断。
+- 原 DeepSeek 数据去 thinking 后长度约 p50≈26k / p90≈33k / max≈42k；CodeBuddy 数据不压缩时只算当前轮就有 34 条超过 16k（全量 1451 条，Qwen 分词器实测）
 
 ## Loss mask 教学示例（仅分词）
 
@@ -55,7 +55,7 @@ loss_mask = [int(label != -100) for label in labels]
 
 `attention_mask` 仍为 1，上下文继续参与模型计算。手算 causal loss 时，用 `logits[:, :-1]` 对齐 `labels[:, 1:]`，忽略 -100 并按有效目标数平均。传给 causal LM 的 labels 保持原长度，由模型内部移位。
 
-生产 `train.py` 仍使用 `assistant_only_loss=True`，会监督所有 assistant；这与本示例只监督本次输出不同。本次没有启动或修改生产训练。后续接入训练须使用已生成 labels 或等效的 prompt/completion 处理，不能重新套用全 assistant mask。
+生产 `train.py` 读取 `to_sft.py` 默认的 prompt/completion 文件时，由 TRL 按同样的前缀方法生成 completion mask（`assistant_only_loss=False`、`completion_only_loss=True`），只监督本次输出。`to_sft.py` 传 `--model` 时已逐条检查 prompt 是 token 前缀。旧的 `messages` 格式文件仍走 `assistant_only_loss=True`，会监督所有 assistant，与本示例口径不同。
 
 仅运行相关回归检查：
 
@@ -80,7 +80,7 @@ training/paper_trail/.venv/bin/python training/paper_trail/check_loss_mask.py
 | 21504 | 单条探针 OK，全量易 OOM | OOM |
 | 22528 / 32768 / 65536 | OOM | OOM |
 
-因此默认 **`max_length=16384`**（双卡 layer-split + QLoRA；超长样本截断）。
+因此默认 **`max_length=16384`**（双卡 layer-split + QLoRA）。`to_sft.py --max-tokens` 设为同一个值，样本在转换时就放得下，训练不截断。TRL 遇到超长样本会保留开头截断，截完没有监督 token 的样本会被直接丢弃，所以两边数值必须一致。
 
 **注意：** 不要设置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`。在本机（NVML 驱动不匹配）会触发 `PeerToPeerAccess` / `nvmlInit` 断言。
 
@@ -97,6 +97,9 @@ CUDA_VISIBLE_DEVICES=0,1 ./run_train.sh --dry-run \
 CUDA_VISIBLE_DEVICES=0,1 ./run_train.sh \
   --config ../../configs/paper_trail/train_qlora_16k.toml \
   --max-steps 1 --max-samples 4
+
+# 配置里的 train_jsonl 指向 datasets/sft/；训练 CodeBuddy 数据时加
+#   --data ../../data/paper_trail/datasets/sft_codebuddy_16k/train.jsonl --output <新目录>
 
 # 完整 1 epoch（双卡 QLoRA，max_length=16384）
 mkdir -p ../../data/paper_trail/models/qwen35-4b-sft-qlora-16k
@@ -124,7 +127,9 @@ CUDA_VISIBLE_DEVICES=0,1 ./run_train.sh \
 ## 检查清单
 
 - [x] `to_sft.py`：去 thinking、保上下文、预算内智能压缩
+- [x] `to_sft.py` 改为 prompt/completion 输出、按 Qwen 分词器放进 16k（当前轮不动，折叠 / 丢弃旧轮）；`train.py` 改为只监督本次输出
+- [ ] 服务器上用新格式冒烟：确认 `load_dataset` 读回的 tool_calls 参数和 tools 定义里没有被补出来的 `None`（datasets 会把不同行里键不一致的嵌套字典合并成同一结构），再看 `template_preview.txt`
 - [x] `apply_chat_template` tools / tool_call / tool_response
 - [x] 双卡 QLoRA 冒烟（layer-split）；完整 epoch 默认 `max_length=16384`
-- [x] 完整 1 epoch 写出最终 adapter + `train_metrics.json`（`train_loss≈0.557`，`epoch=1.0`）
+- [x] 完整 1 epoch 写出最终 adapter + `train_metrics.json`（`train_loss≈0.557`，`epoch=1.0`；旧口径 assistant_only_loss）
 - 校验：`./verify_artifacts.sh ../../data/paper_trail/models/qwen35-4b-sft-qlora-16k`
